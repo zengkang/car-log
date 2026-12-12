@@ -323,6 +323,9 @@ function tokenize(argv, arity, repeatable) {
         details: { argument: token }
       });
     }
+    if (!arity.has(name)) {
+      failUnknownFlag(name);
+    }
     const isBoolean = arity.get(name) === true;
     if (isBoolean) {
       if (inlineValue !== undefined) {
@@ -481,34 +484,49 @@ function getRepeatedFlag(inv, name) {
     return [value];
   return [];
 }
-function argvHasFlag(argv, name) {
-  const target = `--${name}`;
-  for (const token of argv) {
+function scanPreparseFlags(argv, arity) {
+  let hasHelp = false;
+  let hasVersion = false;
+  let hasJson = false;
+  let hasInvalidJson = false;
+  for (let i = 0;i < argv.length; i++) {
+    const token = argv[i];
     if (token === "--")
-      return false;
-    if (token === target || token.startsWith(`${target}=`))
-      return true;
+      break;
+    if (token === "-h") {
+      hasHelp = true;
+      continue;
+    }
+    if (!token.startsWith("--"))
+      continue;
+    const body = token.slice(2);
+    const equalsAt = body.indexOf("=");
+    const name = equalsAt === -1 ? body : body.slice(0, equalsAt);
+    const hasInlineValue = equalsAt !== -1;
+    if (name === "help" && !hasInlineValue) {
+      hasHelp = true;
+      continue;
+    }
+    if (name === "version" && !hasInlineValue) {
+      hasVersion = true;
+      continue;
+    }
+    if (name === "json") {
+      if (hasInlineValue) {
+        hasInvalidJson = true;
+      } else {
+        hasJson = true;
+      }
+      continue;
+    }
+    if (arity.get(name) === false && !hasInlineValue) {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        i += 1;
+      }
+    }
   }
-  return false;
-}
-function argvHasExactFlag(argv, name) {
-  const target = `--${name}`;
-  for (const token of argv) {
-    if (token === "--")
-      return false;
-    if (token === target)
-      return true;
-  }
-  return false;
-}
-function argvHasExactToken(argv, target) {
-  for (const token of argv) {
-    if (token === "--")
-      return false;
-    if (token === target)
-      return true;
-  }
-  return false;
+  return { hasHelp, hasVersion, hasJson, hasInvalidJson };
 }
 
 // src/core/datetime.ts
@@ -546,10 +564,12 @@ function invalidDatetime(input) {
   throw new DomainError("INVALID_ARGUMENT", `Invalid datetime format: "${input}". Expected YYYY-MM-DD, ` + "YYYY-MM-DD HH:MM[:SS], YYYY-MM-DDTHH:MM[:SS], or an ISO datetime " + "with a Z/\xB1HH:MM offset.", { details: { datetime: input } });
 }
 function parseDatetime(input, now = defaultNow) {
-  if (!input || input.trim() === "") {
+  if (input === undefined) {
     return formatNow(now);
   }
   const trimmed = input.trim();
+  if (trimmed === "")
+    invalidDatetime(input);
   const match = DATETIME_PATTERN.exec(trimmed);
   if (!match)
     invalidDatetime(input);
@@ -594,6 +614,14 @@ function parseDatetime(input, now = defaultNow) {
     minute: local.getMinutes(),
     second: local.getSeconds()
   });
+}
+function parseDateBound(input, endOfDay, now = defaultNow) {
+  const trimmed = input.trim();
+  const normalized = parseDatetime(trimmed, now);
+  if (endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed} 23:59:59`;
+  }
+  return normalized;
 }
 function formatNow(now = defaultNow) {
   return formatDate(now());
@@ -675,10 +703,13 @@ function formatBackupTimestamp(date) {
 function formatKm(value) {
   return value.toLocaleString("zh-CN");
 }
-function getCurrentMileageInfo(db, vehicleId) {
-  const row = db.query(`SELECT mileage, datetime FROM records
-       WHERE vehicle_id = ? AND deleted = 0 AND mileage IS NOT NULL
-       ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId);
+function getCurrentMileageInfo(db, vehicleId, options = {}) {
+  const row = options.asOfDate !== undefined ? db.query(`SELECT mileage, datetime FROM records
+             WHERE vehicle_id = ? AND deleted = 0 AND mileage IS NOT NULL
+               AND substr(datetime, 1, 10) <= ?
+             ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId, options.asOfDate) : db.query(`SELECT mileage, datetime FROM records
+             WHERE vehicle_id = ? AND deleted = 0 AND mileage IS NOT NULL
+             ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId);
   if (row) {
     return {
       current_mileage: row.mileage,
@@ -688,11 +719,13 @@ function getCurrentMileageInfo(db, vehicleId) {
   }
   const vehicle = db.query("SELECT initial_mileage, initial_datetime FROM vehicles WHERE id = ? AND deleted = 0").get(vehicleId);
   if (vehicle && vehicle.initial_mileage !== null) {
-    return {
-      current_mileage: vehicle.initial_mileage,
-      current_mileage_datetime: vehicle.initial_datetime,
-      source: "initial_mileage"
-    };
+    if (options.asOfDate === undefined || vehicle.initial_datetime === null || vehicle.initial_datetime.slice(0, 10) <= options.asOfDate) {
+      return {
+        current_mileage: vehicle.initial_mileage,
+        current_mileage_datetime: vehicle.initial_datetime,
+        source: "initial_mileage"
+      };
+    }
   }
   return {
     current_mileage: null,
@@ -700,8 +733,8 @@ function getCurrentMileageInfo(db, vehicleId) {
     source: null
   };
 }
-function getCurrentMileage(db, vehicleId) {
-  return getCurrentMileageInfo(db, vehicleId).current_mileage;
+function getCurrentMileage(db, vehicleId, options = {}) {
+  return getCurrentMileageInfo(db, vehicleId, options).current_mileage;
 }
 function getPreviousRecord(db, vehicleId, datetime, options = {}) {
   const conditions = [
@@ -1500,16 +1533,14 @@ function unsetMaintenanceRule(db, vehicleId, itemId) {
 }
 
 // src/domain/reminders.ts
-function sourceOf(input) {
-  if (input.last_service)
+function resolveAnchorSource(kmSource, dateSource) {
+  if (kmSource === "last_service" || dateSource === "last_service") {
     return "last_service";
-  if (input.rule?.baseline_mileage !== null && input.rule?.baseline_mileage !== undefined) {
+  }
+  if (kmSource === "rule_baseline" || dateSource === "rule_baseline") {
     return "rule_baseline";
   }
-  if (input.rule?.baseline_datetime !== null && input.rule?.baseline_datetime !== undefined) {
-    return "rule_baseline";
-  }
-  if (input.vehicle_initial_mileage !== null || input.vehicle_initial_datetime !== null) {
+  if (kmSource === "vehicle_initial" || dateSource === "vehicle_initial") {
     return "vehicle_initial";
   }
   return "unknown";
@@ -1517,8 +1548,35 @@ function sourceOf(input) {
 function computeReminder(input) {
   const intervalKm = input.rule?.interval_km ?? input.item.default_interval_km ?? null;
   const intervalMonths = input.rule?.interval_months ?? input.item.default_interval_months ?? null;
-  const kmAnchor = input.last_service?.mileage ?? input.rule?.baseline_mileage ?? input.vehicle_initial_mileage ?? null;
-  const dateAnchor = input.last_service?.datetime ?? input.rule?.baseline_datetime ?? input.vehicle_initial_datetime ?? null;
+  let kmAnchor = null;
+  let kmAnchorSource = null;
+  let dateAnchor = null;
+  let dateAnchorSource = null;
+  if (input.last_service) {
+    if (input.last_service.mileage !== null) {
+      kmAnchor = input.last_service.mileage;
+      kmAnchorSource = "last_service";
+    }
+    if (input.last_service.datetime !== null) {
+      dateAnchor = input.last_service.datetime;
+      dateAnchorSource = "last_service";
+    }
+  } else {
+    if (input.rule?.baseline_mileage !== null && input.rule?.baseline_mileage !== undefined) {
+      kmAnchor = input.rule.baseline_mileage;
+      kmAnchorSource = "rule_baseline";
+    } else if (input.vehicle_initial_mileage !== null) {
+      kmAnchor = input.vehicle_initial_mileage;
+      kmAnchorSource = "vehicle_initial";
+    }
+    if (input.rule?.baseline_datetime !== null && input.rule?.baseline_datetime !== undefined) {
+      dateAnchor = input.rule.baseline_datetime;
+      dateAnchorSource = "rule_baseline";
+    } else if (input.vehicle_initial_datetime !== null) {
+      dateAnchor = input.vehicle_initial_datetime;
+      dateAnchorSource = "vehicle_initial";
+    }
+  }
   const nextDueMileage = intervalKm !== null && kmAnchor !== null ? kmAnchor + intervalKm : null;
   let nextDueDatetime = null;
   if (intervalMonths !== null && dateAnchor !== null) {
@@ -1542,6 +1600,7 @@ function computeReminder(input) {
   } else {
     status = "ok";
   }
+  const source = resolveAnchorSource(nextDueMileage !== null ? kmAnchorSource : null, nextDueDatetime !== null ? dateAnchorSource : null);
   return {
     item: input.item.code,
     name: input.item.name,
@@ -1555,7 +1614,7 @@ function computeReminder(input) {
     next_due_datetime: nextDueDatetime,
     remaining_km: remainingKm,
     remaining_days: remainingDays,
-    source: sourceOf(input)
+    source
   };
 }
 function reminderUrgency(reminder, thresholds) {
@@ -1675,7 +1734,7 @@ function getVehicleReminders(db, vehicleId, options = {}) {
   const vehicle = assertActiveVehicle(db, vehicleId);
   const today = resolveToday(options);
   const thresholds = getReminderThresholds(db);
-  const currentMileage = getCurrentMileage(db, vehicleId);
+  const currentMileage = getCurrentMileage(db, vehicleId, { asOfDate: today });
   const effective = listEffectiveRules(db, vehicleId);
   const lastServices = getLastMaintenanceServicesByVehicle(db, vehicleId, today);
   const reminders = effective.filter((entry) => entry.enabled).map((entry) => computeReminder({
@@ -1701,7 +1760,7 @@ function getVehicleReminderForItem(db, vehicleId, item, options = {}) {
     last_service: getLastMaintenanceService(db, vehicle.id, item.id, today),
     vehicle_initial_mileage: vehicle.initial_mileage,
     vehicle_initial_datetime: vehicle.initial_datetime,
-    current_mileage: getCurrentMileage(db, vehicleId),
+    current_mileage: getCurrentMileage(db, vehicleId, { asOfDate: today }),
     today,
     due_soon_km: thresholds.due_soon_km,
     due_soon_days: thresholds.due_soon_days
@@ -1715,7 +1774,7 @@ function buildMaintenanceRuleView(db, vehicle, item, options = {}) {
 function listMaintenanceRuleViews(db, vehicle, options = {}) {
   const today = resolveToday(options);
   const thresholds = getReminderThresholds(db);
-  const currentMileage = getCurrentMileage(db, vehicle.id);
+  const currentMileage = getCurrentMileage(db, vehicle.id, { asOfDate: today });
   const effective = listEffectiveRules(db, vehicle.id);
   const lastServices = getLastMaintenanceServicesByVehicle(db, vehicle.id, today);
   return effective.map((entry) => {
@@ -1937,24 +1996,27 @@ function computePendingSummary(baseline, baselineMileage, pendingRecords, segmen
   }
   const tankCapacity = finite(options.tankCapacityL);
   let tank = null;
-  if (tankCapacity !== null && tankCapacity > 0 && estimate !== null && estimateLiters !== null && averageConsumption !== null) {
+  if (tankCapacity !== null && tankCapacity > 0 && estimate !== null && estimateLiters !== null) {
     const litersAfterFill = tankCapacity - estimateLiters + liters;
-    if (estimateLiters < 0 || estimateLiters > tankCapacity) {
-      warnings.push(createWarning("TANK_INCONSISTENT", `\u4F30\u7B97\u6D88\u8017 ${estimateLiters.toFixed(2)} L \u8D85\u51FA\u6CB9\u7BB1\u5BB9\u91CF ${tankCapacity} L\uFF0C\u8BF7\u68C0\u67E5\u8BB0\u5F55`, {
+    if (litersAfterFill < 0 || litersAfterFill > tankCapacity) {
+      warnings.push(createWarning("TANK_INCONSISTENT", `\u4F30\u7B97\u5269\u4F59\u6CB9\u91CF ${litersAfterFill.toFixed(2)} L \u8D85\u51FA\u6CB9\u7BB1\u6709\u6548\u8303\u56F4 [0, ${tankCapacity}] L\uFF0C\u8BF7\u68C0\u67E5\u8BB0\u5F55`, {
         estimate_liters: estimateLiters,
+        liters_after_fill: litersAfterFill,
         tank_capacity_l: tankCapacity
       }));
     }
+    const safeLitersAfterFill = Math.min(tankCapacity, Math.max(0, litersAfterFill));
     tank = {
       drop_liters: estimateLiters - liters,
-      liters_after_fill: litersAfterFill,
-      ratio: litersAfterFill / tankCapacity,
-      range_km: averageConsumption > 0 ? litersAfterFill / averageConsumption * 100 : 0
+      liters_after_fill: safeLitersAfterFill,
+      ratio: safeLitersAfterFill / tankCapacity,
+      range_km: estimate.l_per_100km > 0 ? safeLitersAfterFill / estimate.l_per_100km * 100 : 0
     };
   }
   let gauge = null;
   const fuelLevel = finite(latestPending.fuel_level_after);
-  if (tankCapacity !== null && tankCapacity > 0 && distance > 0 && fuelLevel !== null) {
+  const gaugeDistance = lastRefuelMileage - baselineMileage;
+  if (tankCapacity !== null && tankCapacity > 0 && gaugeDistance > 0 && fuelLevel !== null) {
     const gaugeLiters = tankCapacity * (1 - fuelLevel) + liters;
     if (fuelLevel < 0 || fuelLevel > 1 || gaugeLiters > tankCapacity + liters) {
       warnings.push(createWarning("GAUGE_INCONSISTENT", `\u6CB9\u8868\u6BD4\u4F8B ${fuelLevel} \u4E0E\u6CB9\u7BB1\u5BB9\u91CF ${tankCapacity} L \u4E0D\u4E00\u81F4\uFF0C\u6CB9\u8868\u4F30\u7B97\u53EF\u80FD\u4E0D\u53EF\u9760`, {
@@ -1964,14 +2026,14 @@ function computePendingSummary(baseline, baselineMileage, pendingRecords, segmen
       }));
     }
     const remainingLiters = tankCapacity * fuelLevel;
-    const perKm = gaugeLiters / distance;
+    const perKm = gaugeLiters / gaugeDistance;
     gauge = {
-      l_per_100km: gaugeLiters / distance * 100,
+      l_per_100km: gaugeLiters / gaugeDistance * 100,
       liters: gaugeLiters,
       cost: pricePerLiter === null ? null : gaugeLiters * pricePerLiter,
-      cost_per_km: pricePerLiter === null ? null : gaugeLiters * pricePerLiter / distance,
+      cost_per_km: pricePerLiter === null ? null : gaugeLiters * pricePerLiter / gaugeDistance,
       remaining_liters: remainingLiters,
-      range_km: perKm > 0 ? remainingLiters / perKm : 0,
+      range_km: perKm > 0 ? Math.max(0, remainingLiters) / perKm : 0,
       basis: "gauge",
       estimate: true,
       confidence
@@ -2441,11 +2503,13 @@ function createMaintenanceRecord(db, input, options = {}) {
 function updateMaintenanceRecord(db, id, patch, options = {}) {
   const now = options.now ?? defaultNow;
   const existing = assertRecordType(db, id, "maintenance");
-  const mileage = patch.mileage ?? existing.mileage;
-  if (mileage === null || mileage === undefined) {
-    throw new DomainError("INVALID_ARGUMENT", "\u8BE5\u4FDD\u517B\u8BB0\u5F55\u7F3A\u5C11\u91CC\u7A0B\u503C\uFF0C\u65E0\u6CD5\u66F4\u65B0", { details: { record_id: id } });
+  let mileage;
+  if (patch.mileage !== undefined) {
+    requirePositive("mileage", patch.mileage);
+    mileage = patch.mileage;
+  } else {
+    mileage = existing.mileage;
   }
-  requirePositive("mileage", mileage);
   let cost;
   if (patch.cost !== undefined) {
     if (patch.cost !== null)
@@ -2457,7 +2521,9 @@ function updateMaintenanceRecord(db, id, patch, options = {}) {
   const datetime = patch.datetime !== undefined ? parseDatetime(patch.datetime, now) : existing.datetime;
   const items = patch.item_ids !== undefined ? requireMaintenanceItemsByIds(db, patch.item_ids) : getMaintenanceRecordItems(db, id);
   const warnings = [];
-  checkMileageOrder(db, { vehicleId: existing.vehicle_id, mileage, datetime, excludeId: id }, options.force, warnings);
+  if (mileage !== null) {
+    checkMileageOrder(db, { vehicleId: existing.vehicle_id, mileage, datetime, excludeId: id }, options.force, warnings);
+  }
   if (options.dryRun === true) {
     return {
       record: {
@@ -2475,7 +2541,9 @@ function updateMaintenanceRecord(db, id, patch, options = {}) {
       dryRun: true
     };
   }
-  const recordPatch = { mileage, cost, datetime };
+  const recordPatch = { cost, datetime };
+  if (mileage !== null)
+    recordPatch.mileage = mileage;
   if (patch.note !== undefined)
     recordPatch.note = patch.note;
   let record;
@@ -2513,27 +2581,29 @@ function listMaintenanceRecords(db, vehicleId, options = {}) {
     ...options
   });
 }
-function daysBetween(from, to) {
-  const fromMs = new Date(from.replace(" ", "T")).getTime();
-  const toMs = new Date(to.replace(" ", "T")).getTime();
-  return Math.floor((toMs - fromMs) / (1000 * 60 * 60 * 24));
-}
-function getMaintenanceInterval(db, vehicleId) {
+function getMaintenanceInterval(db, vehicleId, options = {}) {
+  const today = options.today ?? dateOf(formatNow(options.now ?? defaultNow));
   const latest = db.query(`SELECT * FROM records
        WHERE vehicle_id = ? AND deleted = 0 AND mileage IS NOT NULL
-       ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId);
+         AND substr(datetime, 1, 10) <= ?
+       ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId, today);
   if (!latest || latest.mileage === null)
     return null;
-  const lastMaintenance = db.query(`SELECT * FROM records
-       WHERE vehicle_id = ? AND record_type = 'maintenance' AND deleted = 0
-         AND datetime <= ?
-       ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId, latest.datetime);
+  const lastMaintenance = options.itemId !== undefined ? db.query(`SELECT r.* FROM records r
+             JOIN maintenance_record_items mri ON mri.record_id = r.id
+             WHERE r.vehicle_id = ? AND r.record_type = 'maintenance' AND r.deleted = 0
+               AND mri.item_id = ?
+               AND substr(r.datetime, 1, 10) <= ?
+             ORDER BY r.datetime DESC, r.id DESC LIMIT 1`).get(vehicleId, options.itemId, today) : db.query(`SELECT * FROM records
+             WHERE vehicle_id = ? AND record_type = 'maintenance' AND deleted = 0
+               AND substr(datetime, 1, 10) <= ?
+             ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId, today);
   if (!lastMaintenance || lastMaintenance.mileage === null)
     return null;
   return {
     last_maintenance_datetime: lastMaintenance.datetime,
     last_maintenance_mileage: lastMaintenance.mileage,
-    days_since: daysBetween(lastMaintenance.datetime, latest.datetime),
+    days_since: calendarDaysBetween(dateOf(lastMaintenance.datetime), today),
     distance_since: latest.mileage - lastMaintenance.mileage,
     current_datetime: latest.datetime,
     current_mileage: latest.mileage
@@ -2750,15 +2820,11 @@ function buildRefuelWriteContext(db, vehicle, result, mode) {
 
 // src/domain/stats.ts
 function normalizeBound(flag, raw, endOfDay) {
-  const trimmed = raw.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return `${trimmed} ${endOfDay ? "23:59:59" : "00:00:00"}`;
+  try {
+    return parseDateBound(raw, endOfDay);
+  } catch {
+    throw new DomainError("INVALID_ARGUMENT", `\u53C2\u6570 --${flag} \u65E0\u6548\uFF1A\u300C${raw}\u300D\uFF0C\u8BF7\u4F7F\u7528 YYYY-MM-DD\u3001YYYY-MM-DD HH:MM[:SS] \u6216\u5E26\u65F6\u533A\u7684 ISO \u65F6\u95F4`, { details: { flag, value: raw } });
   }
-  const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
-  if (!match) {
-    throw new DomainError("INVALID_ARGUMENT", `\u53C2\u6570 --${flag} \u65E0\u6548\uFF1A\u300C${raw}\u300D\uFF0C\u8BF7\u4F7F\u7528 YYYY-MM-DD \u6216 YYYY-MM-DD HH:MM[:SS]`, { details: { flag, value: raw } });
-  }
-  return `${match[1]} ${match[2]}:${match[3]}:${match[4] ?? "00"}`;
 }
 function resolvePeriod(options = {}) {
   const hasRange = options.from !== undefined || options.to !== undefined;
@@ -2829,9 +2895,9 @@ function getBoundaryReadings(db, vehicleId, period) {
   const base = "SELECT id, datetime, mileage FROM records " + "WHERE vehicle_id = ? AND deleted = 0 AND mileage IS NOT NULL";
   let start;
   if (period.from === null) {
-    start = db.query(`${base} ORDER BY datetime ASC, id ASC LIMIT 1`).get(vehicleId) ?? null;
+    start = period.to === null ? db.query(`${base} ORDER BY datetime ASC, id ASC LIMIT 1`).get(vehicleId) ?? null : db.query(`${base} AND datetime <= ? ORDER BY datetime ASC, id ASC LIMIT 1`).get(vehicleId, period.to) ?? null;
   } else {
-    start = db.query(`${base} AND datetime <= ? ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId, period.from) ?? null;
+    start = db.query(`${base} AND datetime < ? ORDER BY datetime DESC, id DESC LIMIT 1`).get(vehicleId, period.from) ?? null;
     if (start === null) {
       start = period.to === null ? db.query(`${base} AND datetime >= ? ORDER BY datetime ASC, id ASC LIMIT 1`).get(vehicleId, period.from) ?? null : db.query(`${base} AND datetime >= ? AND datetime <= ?
                  ORDER BY datetime ASC, id ASC LIMIT 1`).get(vehicleId, period.from, period.to) ?? null;
@@ -2873,6 +2939,17 @@ function resolveMonthCount(period, span) {
     return 1;
   const months = (Number(toMatch[1]) - Number(fromMatch[1])) * 12 + (Number(toMatch[2]) - Number(fromMatch[2])) + 1;
   return Math.max(1, months);
+}
+function resolveMonthIntersectionDays(month, effectiveStartDate, effectiveEndDate) {
+  const [yearPart, monthPart] = month.split("-");
+  const fullMonthDays = daysInMonth(Number(yearPart), Number(monthPart));
+  const monthStart = `${month}-01`;
+  const monthEnd = `${month}-${String(fullMonthDays).padStart(2, "0")}`;
+  const start = effectiveStartDate !== null && effectiveStartDate > monthStart ? effectiveStartDate : monthStart;
+  const end = effectiveEndDate !== null && effectiveEndDate < monthEnd ? effectiveEndDate : monthEnd;
+  if (end < start)
+    return fullMonthDays;
+  return Math.max(1, calendarDaysBetween(start, end) + 1);
 }
 function evaluateDistance(period, start, end, zeroMessage, warnings) {
   if (start === null || end === null) {
@@ -3037,10 +3114,13 @@ function computeMileageStats(db, vehicleId, options = {}) {
       startIndex = 0;
     } else {
       for (let index = 0;index < readings.length; index += 1) {
-        if (readings[index].datetime <= period.from)
+        if (readings[index].datetime < period.from)
           startIndex = index;
         else
           break;
+      }
+      if (startIndex < 0) {
+        startIndex = 0;
       }
     }
   }
@@ -3049,30 +3129,39 @@ function computeMileageStats(db, vehicleId, options = {}) {
   const end = missing ? null : readings[readings.length - 1];
   const warnings = [];
   const distance = evaluateDistance(period, start, end, "\u671F\u95F4\u8D77\u6B62\u91CC\u7A0B\u76F8\u540C\uFF0C\u8DDD\u79BB\u4E3A 0", warnings);
-  const byMonthMap = new Map;
-  if (startIndex >= 0) {
-    for (let index = startIndex + 1;index < readings.length; index += 1) {
-      const delta = readings[index].mileage - readings[index - 1].mileage;
-      const month = readings[index].datetime.slice(0, 7);
-      byMonthMap.set(month, (byMonthMap.get(month) ?? 0) + delta);
-    }
-  }
-  const byMonth = [...byMonthMap.entries()].filter(([, monthDistance]) => monthDistance !== 0).sort(([a], [b]) => a.localeCompare(b)).map(([month, monthDistance]) => {
-    const [yearPart, monthPart] = month.split("-");
-    const days2 = daysInMonth(Number(yearPart), Number(monthPart));
-    return {
-      month,
-      distance: monthDistance,
-      days: days2,
-      daily_average: monthDistance / days2
-    };
-  });
   const span = readings.length > 0 ? {
     first: readings[0].datetime,
     last: readings[readings.length - 1].datetime
   } : null;
   const days = resolveDayCount(period, span);
   const months = resolveMonthCount(period, span);
+  const byMonth = [];
+  if (distance !== null && startIndex >= 0) {
+    const byMonthMap = new Map;
+    for (let index = startIndex + 1;index < readings.length; index += 1) {
+      const delta = readings[index].mileage - readings[index - 1].mileage;
+      const month = readings[index].datetime.slice(0, 7);
+      byMonthMap.set(month, (byMonthMap.get(month) ?? 0) + delta);
+    }
+    const effective = resolveEffectiveSpan(period, span);
+    const effectiveStartDate = effective ? dateOf(effective.first) : null;
+    const effectiveEndDate = effective ? dateOf(effective.last) : null;
+    for (const [month, monthDistance] of [...byMonthMap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      if (monthDistance < 0) {
+        warnings.push(createWarning("MILEAGE_MONTH_NEGATIVE", `${month} \u6708\u4EFD\u91CC\u7A0B\u53D8\u5316\u4E3A\u8D1F\u503C (${monthDistance} km)\uFF0C\u5DF2\u4ECE\u6708\u5EA6\u5206\u7EC4\u4E2D\u6392\u9664\uFF0C\u8BF7\u8FD0\u884C doctor \u68C0\u67E5\u91CC\u7A0B\u987A\u5E8F`, { month, distance: monthDistance }));
+        continue;
+      }
+      if (monthDistance === 0)
+        continue;
+      const monthDays = resolveMonthIntersectionDays(month, effectiveStartDate, effectiveEndDate);
+      byMonth.push({
+        month,
+        distance: monthDistance,
+        days: monthDays,
+        daily_average: monthDistance / monthDays
+      });
+    }
+  }
   return {
     period,
     distance,
@@ -3670,18 +3759,19 @@ function parseEnumFlag(flag, raw, allowed) {
   }
   return raw;
 }
-function parseDateBound(flag, raw, endOfDay, now) {
+function parseDateBound2(flag, raw, endOfDay, now) {
   if (raw === undefined)
     return;
-  if (endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    return `${raw} 23:59:59`;
+  try {
+    return parseDateBound(raw, endOfDay, now);
+  } catch {
+    throw new AppError("INVALID_ARGUMENT", `\u53C2\u6570 --${flag} \u65E0\u6548\uFF1A\u300C${raw}\u300D\uFF0C\u8BF7\u4F7F\u7528 YYYY-MM-DD\u3001YYYY-MM-DD HH:MM[:SS] \u6216\u5E26\u65F6\u533A\u7684 ISO \u65F6\u95F4`, { details: { flag, value: raw } });
   }
-  return parseDatetimeFlag(flag, raw, now);
 }
 function parseListOptions(inv, ctx) {
   return {
-    from: parseDateBound("from", getStringFlag(inv, "from"), false, ctx.now),
-    to: parseDateBound("to", getStringFlag(inv, "to"), true, ctx.now),
+    from: parseDateBound2("from", getStringFlag(inv, "from"), false, ctx.now),
+    to: parseDateBound2("to", getStringFlag(inv, "to"), true, ctx.now),
     limit: parseNumberFlag("limit", getStringFlag(inv, "limit"), {
       integer: true,
       positive: true
@@ -5551,7 +5641,10 @@ function runStatus(ctx, inv, includeInterval) {
     });
     return;
   }
-  const interval = getMaintenanceInterval(db, vehicle.id);
+  const interval = getMaintenanceInterval(db, vehicle.id, {
+    now: ctx.now,
+    itemId: item?.id
+  });
   const data = {
     vehicle: loadVehicleView(db, vehicle),
     interval,
@@ -6732,10 +6825,12 @@ function sortedUnique(values) {
 function createImportContext(db, document, options) {
   const recordIdCeiling = db.query("SELECT MAX(id) AS max_id FROM records").get()?.max_id ?? 0;
   const expenseIdCeiling = db.query("SELECT MAX(id) AS max_id FROM expenses").get()?.max_id ?? 0;
+  const isEmptyTargetDb = (db.query("SELECT COUNT(*) AS count FROM vehicles").get()?.count ?? 0) === 0;
   return {
     db,
     document,
     replace: options.replace,
+    isEmptyTargetDb,
     stamp: options.stamp,
     counts: {
       vehicles: 0,
@@ -6750,6 +6845,7 @@ function createImportContext(db, document, options) {
     recordIdCeiling,
     expenseIdCeiling,
     vehicleMap: new Map,
+    matchedVehicleIds: new Set,
     itemMap: new Map,
     recordMap: new Map
   };
@@ -6835,7 +6931,19 @@ function importVehicles(ctx) {
           }
         });
       }
+      if (replace && !sameVehicle(candidate, row)) {
+        db.query(`UPDATE vehicles
+             SET plate = ?, tank_capacity_l = ?, initial_mileage = ?,
+                 initial_datetime = ?, updated_at = ?
+           WHERE id = ?`).run(row.plate, row.tank_capacity_l, row.initial_mileage, row.initial_datetime, row.updated_at, candidate.id);
+        candidate.plate = row.plate;
+        candidate.tank_capacity_l = row.tank_capacity_l;
+        candidate.initial_mileage = row.initial_mileage;
+        candidate.initial_datetime = row.initial_datetime;
+        candidate.updated_at = row.updated_at;
+      }
       claimedVehicleIds.add(candidate.id);
+      ctx.matchedVehicleIds.add(candidate.id);
       vehicleMap.set(row.id, candidate.id);
       counts.skipped += 1;
       continue;
@@ -6852,7 +6960,7 @@ function importVehicles(ctx) {
   }
 }
 function importMaintenanceItems(ctx) {
-  const { db, document, counts, itemMap } = ctx;
+  const { db, document, replace, isEmptyTargetDb, counts, itemMap } = ctx;
   for (const row of document.items) {
     const existing = db.query("SELECT * FROM maintenance_items WHERE code = ? COLLATE NOCASE LIMIT 1").get(row.code);
     if (existing) {
@@ -6860,6 +6968,33 @@ function importMaintenanceItems(ctx) {
       if (sameItem(existing, row)) {
         counts.skipped += 1;
         continue;
+      }
+      if (!replace && !isEmptyTargetDb) {
+        importConflict(`\u4FDD\u517B\u9879\u76EE\u300C${row.code}\u300D\u5728\u76EE\u6807\u5E93\u4E2D\u5DF2\u5B58\u5728\u4E14\u5B9A\u4E49\u4E0D\u540C\uFF0Cmerge \u6A21\u5F0F\u4E0D\u4F1A\u9759\u9ED8\u8986\u76D6\u5168\u5C40\u76EE\u5F55`, {
+          entity: "maintenance_item",
+          code: row.code,
+          target: {
+            id: existing.id,
+            code: existing.code,
+            name: existing.name,
+            aliases: existing.aliases,
+            category: existing.category,
+            default_interval_km: existing.default_interval_km,
+            default_interval_months: existing.default_interval_months,
+            description: existing.description,
+            is_active: existing.is_active
+          },
+          incoming: {
+            code: row.code,
+            name: row.name,
+            aliases: row.aliases,
+            category: row.category,
+            default_interval_km: row.default_interval_km,
+            default_interval_months: row.default_interval_months,
+            description: row.description,
+            is_active: row.is_active
+          }
+        });
       }
       db.query(`UPDATE maintenance_items
            SET code = ?, name = ?, aliases = ?, category = ?,
@@ -6882,7 +7017,7 @@ function importMaintenanceItems(ctx) {
 function clearReplacedVehicles(ctx) {
   if (!ctx.replace)
     return;
-  const targetVehicleIds = sortedUnique([...ctx.vehicleMap.values()]);
+  const targetVehicleIds = sortedUnique([...ctx.matchedVehicleIds]);
   for (const vehicleId of targetVehicleIds) {
     ctx.db.query(`UPDATE records SET deleted = 1, updated_at = ?
          WHERE vehicle_id = ? AND deleted = 0`).run(ctx.stamp, vehicleId);
@@ -6930,6 +7065,7 @@ function importMaintenanceRules(ctx) {
 }
 function importExpenses(ctx) {
   const { db, document, replace, counts, expenseIdCeiling, vehicleMap } = ctx;
+  const claimedExpenseIds = new Set;
   for (const row of document.expenses) {
     const vehicleId = vehicleMap.get(row.vehicle_id);
     if (vehicleId === undefined) {
@@ -6938,15 +7074,19 @@ function importExpenses(ctx) {
       });
     }
     if (!replace) {
-      const existing = db.query(`SELECT * FROM expenses
+      const candidates = db.query(`SELECT * FROM expenses
            WHERE vehicle_id = ? AND category = ? AND amount = ?
-             AND datetime = ? AND id <= ?
-           ORDER BY id ASC LIMIT 1`).get(vehicleId, row.category, row.amount, row.datetime, expenseIdCeiling);
-      if (existing) {
-        if (existing.deleted !== row.deleted || existing.note === row.note) {
+             AND datetime = ? AND deleted = ? AND id <= ?
+           ORDER BY id ASC`).all(vehicleId, row.category, row.amount, row.datetime, row.deleted, expenseIdCeiling).filter((candidate) => !claimedExpenseIds.has(candidate.id));
+      if (candidates.length > 0) {
+        const identical = candidates.find((candidate) => candidate.note === row.note);
+        if (identical) {
+          claimedExpenseIds.add(identical.id);
           counts.skipped += 1;
           continue;
         }
+        const existing = candidates[0];
+        claimedExpenseIds.add(existing.id);
         db.query("UPDATE expenses SET note = ?, updated_at = ? WHERE id = ?").run(row.note, row.updated_at, existing.id);
         counts.expenses += 1;
         continue;
@@ -6960,12 +7100,20 @@ function importExpenses(ctx) {
   }
 }
 function importSettings(ctx) {
-  const { db, document, counts } = ctx;
+  const { db, document, replace, isEmptyTargetDb, counts } = ctx;
   for (const row of document.settings) {
     const existing = db.query("SELECT value FROM settings WHERE key = ?").get(row.key);
     if (existing?.value === row.value) {
       counts.skipped += 1;
       continue;
+    }
+    if (existing && !replace && !isEmptyTargetDb) {
+      importConflict(`\u5168\u5C40\u8BBE\u7F6E\u300C${row.key}\u300D\u5728\u76EE\u6807\u5E93\u4E2D\u5DF2\u5B58\u5728\u4E0D\u540C\u503C\uFF08\u76EE\u6807: ${existing.value}\uFF0C\u5BFC\u5165: ${row.value}\uFF09\uFF0Cmerge \u6A21\u5F0F\u4E0D\u4F1A\u9759\u9ED8\u8986\u76D6\u5168\u5C40\u8BBE\u7F6E`, {
+        entity: "setting",
+        key: row.key,
+        target: { value: existing.value },
+        incoming: { value: row.value }
+      });
     }
     db.query(`INSERT INTO settings (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(row.key, row.value);
@@ -7310,14 +7458,26 @@ function parseImportDocument(raw, stamp) {
   const settings = requireArray(root, "settings").map((row, index) => {
     const context = `settings[${index}]`;
     const key = requireString(row, "key", context);
-    if (key.startsWith(IDEMPOTENCY_KEY_PREFIX)) {
+    if (key.toLowerCase().startsWith(IDEMPOTENCY_KEY_PREFIX)) {
       invalidArg(`${context}\uFF1Aidempotency:* \u8BBE\u7F6E\u4E0D\u80FD\u5BFC\u5165`, { field: "key" });
+    }
+    if (!DUE_SOON_SETTING_KEYS.includes(key)) {
+      invalidArg(`${context}\uFF1A\u672A\u77E5\u7684\u8BBE\u7F6E\u9879\u300C${key}\u300D\uFF0C\u53EA\u652F\u6301 ${DUE_SOON_SETTING_KEYS.join(" / ")}`, { field: "key", value: key, allowed: DUE_SOON_SETTING_KEYS });
     }
     const value = row.value;
     if (typeof value !== "string") {
       invalidArg(`${context} \u7684 value \u5FC5\u987B\u662F\u5B57\u7B26\u4E32`, { field: "value" });
     }
-    return { key, value };
+    const trimmed = value.trim();
+    const parsed = Number(trimmed);
+    if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(parsed) || parsed <= 0) {
+      invalidArg(`${context} \u7684 ${key} \u5FC5\u987B\u662F\u5927\u4E8E 0 \u7684\u6574\u6570`, {
+        field: "value",
+        key,
+        value
+      });
+    }
+    return { key, value: String(parsed) };
   });
   const document = {
     schema_version: EXPORT_SCHEMA_VERSION,
@@ -7427,6 +7587,7 @@ function importRecords(ctx) {
       codes: rows.map((entry) => entry.code).sort()
     };
   };
+  const claimedRecordIds = new Set;
   for (const row of document.records) {
     const vehicleId = vehicleMap.get(row.vehicle_id);
     if (vehicleId === undefined) {
@@ -7438,8 +7599,8 @@ function importRecords(ctx) {
       const candidates = db.query(`SELECT * FROM records
            WHERE vehicle_id = ? AND record_type = ? AND datetime = ?
              AND mileage IS ? AND liters IS ? AND cost IS ?
-             AND id <= ?
-           ORDER BY id ASC`).all(vehicleId, row.record_type, row.datetime, row.mileage, row.liters, row.cost, recordIdCeiling);
+             AND deleted = ? AND id <= ?
+           ORDER BY id ASC`).all(vehicleId, row.record_type, row.datetime, row.mileage, row.liters, row.cost, row.deleted, recordIdCeiling).filter((candidate) => !claimedRecordIds.has(candidate.id));
       if (candidates.length > 0) {
         const exportItemIds = row.record_type === "maintenance" ? mappedLinkItemIds(row.id) : [];
         const incomingItemCodes = row.record_type === "maintenance" ? exportItemIds.map((id) => mappedItemCodeById.get(id) ?? "").sort() : [];
@@ -7463,6 +7624,7 @@ function importRecords(ctx) {
         if (!identical) {
           throwRecordConflict(row, vehicleId, candidates, itemSetOf(candidates[0].id), exportItemIds, incomingItemCodes);
         }
+        claimedRecordIds.add(identical.id);
         recordMap.set(row.id, identical.id);
         counts.skipped += 1;
         continue;
@@ -7587,7 +7749,7 @@ var importCommand = {
     const replace = getBooleanFlag(inv, "replace");
     const yes = getBooleanFlag(inv, "yes");
     const dryRun = getBooleanFlag(inv, "dry-run");
-    if (replace && !yes) {
+    if (replace && !yes && !dryRun) {
       throw new AppError("INVALID_ARGUMENT", "\u4F7F\u7528 --replace \u4F1A\u66FF\u6362\u5BFC\u51FA\u8303\u56F4\u5185\u7684\u8F66\u8F86\u6570\u636E\uFF0C\u5FC5\u987B\u540C\u65F6\u4F20 --yes \u786E\u8BA4", {
         hint: "\u5148\u7528 --dry-run \u9884\u89C8\uFF0C\u786E\u8BA4\u5F71\u54CD\u8303\u56F4\u540E\u52A0 --replace --yes",
         details: { flag: "yes", requires_yes: true }
@@ -7665,6 +7827,11 @@ function checkRecordFields(ctx, records) {
       if (record.mileage === null) {
         ctx.push("REFUEL_MISSING_MILEAGE", "error", `\u52A0\u6CB9\u8BB0\u5F55 ${record.id} \u7F3A\u5C11\u91CC\u7A0B\uFF0C\u6CB9\u8017\u5206\u6BB5\u65E0\u6CD5\u8BA1\u7B97`, recordEntity(record), `refuel update ${record.id} --mileage KM`);
       }
+      if (record.cost === null) {
+        ctx.push("REFUEL_MISSING_COST", "error", `\u52A0\u6CB9\u8BB0\u5F55 ${record.id} \u7F3A\u5C11\u91D1\u989D\uFF08cost\uFF09`, recordEntity(record), `refuel update ${record.id} --cost YUAN`);
+      } else if (record.cost === 0) {
+        ctx.push("NON_POSITIVE_COST", "error", `\u52A0\u6CB9\u8BB0\u5F55 ${record.id} \u7684\u91D1\u989D\u4E3A 0\uFF0C\u5FC5\u987B\u5927\u4E8E 0`, recordEntity(record), `refuel update ${record.id} --cost YUAN`);
+      }
     } else if (record.mileage === null) {
       ctx.push("RECORD_MISSING_MILEAGE", "error", `${RECORD_TYPE_LABELS[record.record_type]}\u8BB0\u5F55 ${record.id} \u7F3A\u5C11\u91CC\u7A0B`, recordEntity(record), `${record.record_type} update ${record.id} --mileage KM`);
     }
@@ -7672,7 +7839,7 @@ function checkRecordFields(ctx, records) {
       ctx.push("NON_POSITIVE_MILEAGE", "error", `\u8BB0\u5F55 ${record.id} \u7684\u91CC\u7A0B\u4E3A ${formatKm2(record.mileage)} km\uFF0C\u5FC5\u987B\u5927\u4E8E 0`, recordEntity(record), `${record.record_type} update ${record.id} --mileage KM`);
     }
     if (record.cost !== null && record.cost < 0) {
-      ctx.push("NEGATIVE_COST", "error", `${RECORD_TYPE_LABELS[record.record_type]}\u8BB0\u5F55 ${record.id} \u7684\u91D1\u989D\u4E3A\u8D1F\u6570\uFF08${record.cost}\uFF09`, recordEntity(record), `${record.record_type} update ${record.id} --cost YUAN`);
+      ctx.push("NEGATIVE_COST", "error", `${RECORD_TYPE_LABELS[record.record_type]}\u8BB0\u5F55 ${record.id} \u7684\u91D1\u989D\u4E3A\u8D1F\u6570\uFF08${record.cost}\uFF09`, recordEntity(record), record.record_type === "mileage" ? null : `${record.record_type} update ${record.id} --cost YUAN`);
     }
   }
 }
@@ -7680,19 +7847,20 @@ function checkMileageOrder2(ctx) {
   const ordered = ctx.db.query(`SELECT * FROM records
        WHERE deleted = 0 AND mileage IS NOT NULL${vehicleWhere(ctx.vehicleId)}
        ORDER BY vehicle_id ASC, datetime ASC, id ASC`).all(...ctx.vehicleParams);
-  let previous;
+  let maxRecord;
   for (const record of ordered) {
-    if (previous !== undefined && previous.vehicle_id === record.vehicle_id && record.mileage < previous.mileage) {
-      ctx.push("MILEAGE_ORDER_INCONSISTENCY", "error", `\u8F66\u8F86 ${record.vehicle_id} \u7684\u91CC\u7A0B\u987A\u5E8F\u5F02\u5E38\uFF1A\u8BB0\u5F55 ${record.id}\uFF08${record.datetime}\uFF0C` + `${formatKm2(record.mileage)} km\uFF09\u5C0F\u4E8E\u524D\u4E00\u6761\u8BB0\u5F55 ${previous.id}\uFF08${previous.datetime}\uFF0C` + `${formatKm2(previous.mileage)} km\uFF09`, {
+    if (maxRecord !== undefined && maxRecord.vehicle_id === record.vehicle_id && record.mileage < maxRecord.mileage) {
+      ctx.push("MILEAGE_ORDER_INCONSISTENCY", "error", `\u8F66\u8F86 ${record.vehicle_id} \u7684\u91CC\u7A0B\u987A\u5E8F\u5F02\u5E38\uFF1A\u8BB0\u5F55 ${record.id}\uFF08${record.datetime}\uFF0C` + `${formatKm2(record.mileage)} km\uFF09\u5C0F\u4E8E\u524D\u4E00\u6761\u8BB0\u5F55 ${maxRecord.id}\uFF08${maxRecord.datetime}\uFF0C` + `${formatKm2(maxRecord.mileage)} km\uFF09`, {
         type: "record_pair",
         vehicle_id: record.vehicle_id,
         record_id: record.id,
-        previous_record_id: previous.id,
+        previous_record_id: maxRecord.id,
         record_mileage: record.mileage,
-        previous_mileage: previous.mileage
+        previous_mileage: maxRecord.mileage
       }, `${record.record_type} update ${record.id} --mileage KM`);
+      continue;
     }
-    previous = record;
+    maxRecord = record;
   }
 }
 function checkExpenseAmounts(ctx, expenses2) {
@@ -7754,7 +7922,7 @@ function checkOrphans(ctx) {
       }, null);
     }
   }
-  const unknownItemLinks = db.query(`SELECT mri.record_id, mri.item_id, r.vehicle_id
+  const unknownItemLinks = db.query(`SELECT mri.record_id, mri.item_id, r.vehicle_id, r.deleted, r.record_type
        FROM maintenance_record_items mri
        JOIN records r ON r.id = mri.record_id
        LEFT JOIN maintenance_items i ON i.id = mri.item_id
@@ -7766,7 +7934,21 @@ function checkOrphans(ctx) {
       record_id: link.record_id,
       item_id: link.item_id,
       vehicle_id: link.vehicle_id
-    }, `maintenance update ${link.record_id} --items \u9879\u76EE\u4EE3\u7801`);
+    }, link.deleted === 0 && link.record_type === "maintenance" ? `maintenance update ${link.record_id} --items \u9879\u76EE\u4EE3\u7801` : null);
+  }
+  const deletedVehicleRecords = db.query(`SELECT r.* FROM records r
+       JOIN vehicles v ON v.id = r.vehicle_id
+       WHERE r.deleted = 0 AND v.deleted = 1${vehicleWhere(vehicleId, "r")}
+       ORDER BY r.id ASC`).all(...vehicleParams);
+  for (const record of deletedVehicleRecords) {
+    ctx.push("DELETED_VEHICLE_RECORD", "error", `\u6D3B\u8DC3${RECORD_TYPE_LABELS[record.record_type]}\u8BB0\u5F55 ${record.id} \u5F52\u5C5E\u4E8E\u5DF2\u5220\u9664\u8F66\u8F86 ${record.vehicle_id}`, recordEntity(record), `${record.record_type} delete ${record.id}`);
+  }
+  const deletedVehicleExpenses = db.query(`SELECT e.id, e.vehicle_id FROM expenses e
+       JOIN vehicles v ON v.id = e.vehicle_id
+       WHERE e.deleted = 0 AND v.deleted = 1${vehicleWhere(vehicleId, "e")}
+       ORDER BY e.id ASC`).all(...vehicleParams);
+  for (const expense of deletedVehicleExpenses) {
+    ctx.push("DELETED_VEHICLE_EXPENSE", "error", `\u6D3B\u8DC3\u6742\u8D39\u8BB0\u5F55 ${expense.id} \u5F52\u5C5E\u4E8E\u5DF2\u5220\u9664\u8F66\u8F86 ${expense.vehicle_id}`, { type: "expense", id: expense.id, vehicle_id: expense.vehicle_id }, `expense delete ${expense.id}`);
   }
 }
 function checkMaintenanceHygiene(ctx) {
@@ -7786,6 +7968,8 @@ function checkMaintenanceHygiene(ctx) {
          AND substr(datetime, 1, 10) > ?${vehicleWhere(vehicleId)}
        ORDER BY datetime ASC, id ASC`).all(today, ...vehicleParams);
   for (const record of futureMaintenance) {
+    if (!isValidDatetime(record.datetime))
+      continue;
     ctx.push("FUTURE_MAINTENANCE", "warning", `\u4FDD\u517B\u8BB0\u5F55 ${record.id} \u7684\u65E5\u671F ${record.datetime} \u665A\u4E8E\u4ECA\u5929 ${today}\uFF0C\u4E0D\u4F1A\u4F5C\u4E3A\u63D0\u9192\u951A\u70B9`, recordEntity(record), `maintenance update ${record.id} --datetime ${today}`);
   }
 }
@@ -7807,7 +7991,7 @@ function checkInvalidDatetimes(ctx, vehicles, activeRecords, activeExpenses) {
         rule_id: row.id,
         vehicle_id: row.vehicle_id,
         item: row.item_code
-      }, `maintenance rule list --car ${row.vehicle_id}`);
+      }, `maintenance rule set --car ${row.vehicle_id} --item ${row.item_code} --baseline-date ${today}`);
     }
   }
   for (const record of activeRecords) {
@@ -7845,13 +8029,20 @@ function checkVehicleReminders(ctx, vehicles) {
     for (const reminder of reminders) {
       const hasInterval = reminder.interval_km !== null || reminder.interval_months !== null;
       if (hasInterval && reminder.source === "unknown") {
+        const baselineFlags = [];
+        if (reminder.interval_km !== null) {
+          baselineFlags.push("--baseline-mileage KM");
+        }
+        if (reminder.interval_months !== null) {
+          baselineFlags.push(`--baseline-date ${ctx.today}`);
+        }
         ctx.push("RULE_WITHOUT_ANCHOR", "warning", `\u8F66\u8F86 ${vehicle.id} \u7684\u9879\u76EE\u300C${reminder.name} (${reminder.item})\u300D\u6CA1\u6709\u53EF\u7528\u7684\u4FDD\u517B\u57FA\u51C6\uFF0C\u65E0\u6CD5\u751F\u6210\u5230\u671F\u63D0\u9192`, {
           type: "reminder",
           vehicle_id: vehicle.id,
           item: reminder.item,
           interval_km: reminder.interval_km,
           interval_months: reminder.interval_months
-        }, `maintenance rule set --car ${vehicle.id} --item ${reminder.item} ` + `--baseline-mileage KM --baseline-date ${ctx.today}`);
+        }, `maintenance rule set --car ${vehicle.id} --item ${reminder.item} ${baselineFlags.join(" ")}`);
       }
     }
   }
@@ -7866,13 +8057,39 @@ function checkDuplicatesAndPartials(ctx, vehicles) {
        HAVING COUNT(*) > 1
        ORDER BY vehicle_id ASC, datetime ASC`).all(...vehicleParams);
   for (const group of duplicateGroups) {
-    ctx.push("DUPLICATE_RECORDS", "warning", `\u8F66\u8F86 ${group.vehicle_id} \u6709 ${group.count} \u6761\u76F8\u540C\u7684${RECORD_TYPE_LABELS[group.record_type]}` + `\u8BB0\u5F55\uFF08${group.datetime}\uFF0CID: ${group.ids}\uFF09`, {
-      type: "record_group",
-      vehicle_id: group.vehicle_id,
-      record_type: group.record_type,
-      datetime: group.datetime,
-      record_ids: group.ids.split(",").map(Number)
-    }, `${group.record_type} list --car ${group.vehicle_id}`);
+    const allIds = group.ids.split(",").map(Number).sort((a, b) => a - b);
+    let duplicateBuckets;
+    if (group.record_type !== "maintenance") {
+      duplicateBuckets = [allIds];
+    } else {
+      const placeholders = allIds.map(() => "?").join(", ");
+      const linkRows = db.query(`SELECT record_id, item_id FROM maintenance_record_items
+           WHERE record_id IN (${placeholders})
+           ORDER BY record_id ASC, item_id ASC`).all(...allIds);
+      const itemMap = new Map;
+      for (const row of linkRows) {
+        const list6 = itemMap.get(row.record_id) ?? [];
+        list6.push(row.item_id);
+        itemMap.set(row.record_id, list6);
+      }
+      const bySignature = new Map;
+      for (const id of allIds) {
+        const sig = (itemMap.get(id) ?? []).join(",");
+        const bucket = bySignature.get(sig) ?? [];
+        bucket.push(id);
+        bySignature.set(sig, bucket);
+      }
+      duplicateBuckets = [...bySignature.values()].filter((bucket) => bucket.length > 1);
+    }
+    for (const bucket of duplicateBuckets) {
+      ctx.push("DUPLICATE_RECORDS", "warning", `\u8F66\u8F86 ${group.vehicle_id} \u6709 ${bucket.length} \u6761\u76F8\u540C\u7684${RECORD_TYPE_LABELS[group.record_type]}` + `\u8BB0\u5F55\uFF08${group.datetime}\uFF0CID: ${bucket.join(",")}\uFF09`, {
+        type: "record_group",
+        vehicle_id: group.vehicle_id,
+        record_type: group.record_type,
+        datetime: group.datetime,
+        record_ids: bucket
+      }, `${group.record_type} list --car ${group.vehicle_id}`);
+    }
   }
   for (const vehicle of vehicles) {
     const latestRefuel = db.query(`SELECT * FROM records
@@ -8213,13 +8430,14 @@ function runCli(argv, input = {}) {
     db: input.db
   };
   let exitCode = 0;
+  const scan = scanPreparseFlags(argv, FLAG_ARITY);
   try {
     if (argv.length === 0) {
       renderUsage(ctx);
-    } else if (argvHasExactFlag(argv, "help") || argvHasExactToken(argv, "-h")) {
-      runHelp(ctx, helpPathTokens(argv), argvHasFlag(argv, "json"));
-    } else if (argvHasExactFlag(argv, "version")) {
-      renderVersion(ctx, argvHasFlag(argv, "json"));
+    } else if (scan.hasHelp && !scan.hasInvalidJson) {
+      runHelp(ctx, helpPathTokens(argv), scan.hasJson);
+    } else if (scan.hasVersion && !scan.hasInvalidJson) {
+      renderVersion(ctx, scan.hasJson);
     } else {
       const parsed = parseArgv(argv, COMMANDS, FLAG_ARITY);
       if (!parsed) {
@@ -8234,7 +8452,7 @@ function runCli(argv, input = {}) {
     }
   } catch (error) {
     const appError = toAppError(error);
-    emitError(ctx, argvHasFlag(argv, "json"), appError);
+    emitError(ctx, scan.hasJson, appError);
     exitCode = appError.exitCode;
   }
   return {
